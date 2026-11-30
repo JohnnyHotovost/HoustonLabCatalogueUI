@@ -97,3 +97,9 @@ credentials.json
 *.pem
 *.key
 .credentials
+
+# Local deployment data (never commit)
+/catalogue-data/
+!/.env.example
+
+/catalogue-backup*.archive.gz

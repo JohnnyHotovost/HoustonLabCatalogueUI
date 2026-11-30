@@ -6,20 +6,33 @@ services:
     image: catalogue-app:stable
     restart: unless-stopped
     depends_on:
-      - mongo
+      mongo:
+        condition: service_healthy
     environment:
-      PORT: 8080
+      PORT: "8080"
       MONGO_URL: mongodb://mongo:27017
       DB_NAME: catalogue_portal
-      CORS_ORIGINS: "*"
-      JWT_SECRET: change-this-long-random-secret
-      TEMP_ADMIN_USERNAME: admin
-      TEMP_ADMIN_PASSWORD: "admin"
+      CORS_ORIGINS: "${CORS_ORIGINS:-*}"
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in .env}"
+      TEMP_ADMIN_USERNAME: "${TEMP_ADMIN_USERNAME:-admin}"
+      TEMP_ADMIN_PASSWORD: "${TEMP_ADMIN_PASSWORD:?Set TEMP_ADMIN_PASSWORD in .env}"
     ports:
-      - "8080:8080"
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 30s
 
   mongo:
     image: mongo:7.0
     restart: unless-stopped
     volumes:
       - ./catalogue-data/mongodb:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
