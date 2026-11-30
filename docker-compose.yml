@@ -14,7 +14,7 @@ services:
       CORS_ORIGINS: "*"
       JWT_SECRET: change-this-long-random-secret
       TEMP_ADMIN_USERNAME: admin
-      TEMP_ADMIN_PASSWORD: HoustonLab10
+      TEMP_ADMIN_PASSWORD: "admin"
     ports:
       - "8080:8080"
 
