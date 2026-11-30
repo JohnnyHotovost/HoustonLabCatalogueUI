@@ -3,14 +3,15 @@ import logging
 import os
 import re
 import uuid
+import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
-import requests
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +20,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.cors import CORSMiddleware
+from security_helpers import (LogoFetchError, fetch_public_url, safe_frontend_file)
 
 
 ROOT_DIR = Path(__file__).parent
@@ -29,6 +31,8 @@ frontend_static_dir = frontend_build_dir / "static"
 mongo_url = os.environ["MONGO_URL"]
 database_name = os.environ["DB_NAME"]
 jwt_secret = os.environ["JWT_SECRET"]
+if len(jwt_secret) < 32 or jwt_secret == "change-this-long-random-secret":
+    raise RuntimeError("JWT_SECRET must be a unique secret of at least 32 characters")
 temp_admin_username = os.environ["TEMP_ADMIN_USERNAME"]
 temp_admin_password = os.environ["TEMP_ADMIN_PASSWORD"]
 
@@ -55,8 +59,12 @@ def normalize_http_url(value: str) -> str:
     if "://" not in cleaned:
         cleaned = f"https://{cleaned}"
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if len(cleaned) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        raise ValueError("Neplatná URL")
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
         raise ValueError("URL musí začínat http:// nebo https://")
+    # Accessing port also rejects malformed port numbers.
+    _ = parsed.port
     return cleaned
 
 
@@ -72,9 +80,10 @@ def verify_password(password: str, password_hash: str) -> bool:
     return password_context.verify(password, password_hash)
 
 
-def create_access_token(username: str) -> str:
+def create_access_token(username: str, auth_version: str) -> str:
     payload = {
         "sub": username,
+        "ver": auth_version,
         "exp": datetime.now(timezone.utc) + timedelta(hours=12),
     }
     return jwt.encode(payload, jwt_secret, algorithm="HS256")
@@ -101,15 +110,26 @@ class AdminPasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+def validate_title(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Název je povinný")
+    return value.strip()
+
+
 class LinkPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=80)
     url: str
     logo_url: Optional[str] = None
-    logo_data: Optional[str] = None
+    logo_data: Optional[str] = Field(default=None, max_length=2_800_000)
     is_active: bool = True
     is_favorite: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def validate_nonblank_title(cls, value: str) -> str:
+        return validate_title(value)
 
     @field_validator("url")
     @classmethod
@@ -130,15 +150,25 @@ class LinkUpdatePayload(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=80)
     url: Optional[str] = None
     logo_url: Optional[str] = None
-    logo_data: Optional[str] = None
+    logo_data: Optional[str] = Field(default=None, max_length=2_800_000)
     is_active: Optional[bool] = None
     is_favorite: Optional[bool] = None
 
+    @field_validator("title", "url", "is_active", "is_favorite")
+    @classmethod
+    def reject_explicit_null(cls, value):
+        if value is None:
+            raise ValueError("Hodnota nesmí být prázdná")
+        return value
+
+    @field_validator("title")
+    @classmethod
+    def validate_nonblank_title(cls, value: str) -> str:
+        return validate_title(value)
+
     @field_validator("url")
     @classmethod
-    def validate_optional_url(cls, value: Optional[str]) -> Optional[str]:
-        if value in (None, ""):
-            return value
+    def validate_optional_url(cls, value: str) -> str:
         return normalize_http_url(value)
 
     @field_validator("logo_url")
@@ -197,7 +227,7 @@ class SettingsUpdatePayload(BaseModel):
 class ReorderPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    link_ids: list[str] = Field(min_length=1)
+    link_ids: list[str] = Field(min_length=1, max_length=500)
 
 
 class ImportLinkPayload(LinkPayload):
@@ -212,7 +242,7 @@ class ImportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     settings: Optional[dict] = None
-    links: list[ImportLinkPayload] = Field(default_factory=list)
+    links: list[ImportLinkPayload] = Field(default_factory=list, max_length=500)
 
 
 class LogoDiscoveryRequest(BaseModel):
@@ -249,8 +279,8 @@ async def get_admin_from_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Neplatný token")
 
     admin = await db.admins.find_one({"username": username}, {"_id": 0})
-    if not admin:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Admin nebyl nalezen")
+    if not admin or payload.get("ver") != admin.get("auth_version", "0"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Přihlášení vypršelo")
     return admin
 
 
@@ -339,17 +369,15 @@ def extract_logo_candidates(page_url: str, html: str) -> list[tuple[str, str]]:
 
 
 def discover_site_logo(url: str) -> dict:
-    page_response = requests.get(url, headers=request_headers, timeout=8)
-    page_response.raise_for_status()
-    html = page_response.text[:100000]
+    page_url, _, body = fetch_public_url(url, max_bytes=100_000)
+    html = body.decode("utf-8", errors="replace")
 
-    for candidate_url, source in extract_logo_candidates(url, html):
+    for candidate_url, source in extract_logo_candidates(page_url, html)[:5]:
         try:
-            image_response = requests.get(candidate_url, headers=request_headers, timeout=6, stream=True)
-            content_type = image_response.headers.get("content-type", "")
-            if image_response.ok and (content_type.startswith("image/") or is_likely_image_url(candidate_url)):
-                return {"found": True, "logo_url": candidate_url, "source": source}
-        except requests.RequestException:
+            final_url, content_type, _ = fetch_public_url(candidate_url, max_bytes=0)
+            if content_type.lower().startswith("image/"):
+                return {"found": True, "logo_url": final_url, "source": source}
+        except LogoFetchError:
             continue
 
     return {"found": False, "logo_url": None, "source": None}
@@ -441,13 +469,28 @@ async def track_click(link_id: str):
     return {"success": True}
 
 
+# Per-worker, bounded login attempt limiter. A trusted reverse proxy may
+# aggregate clients; use a shared limiter for multi-worker deployments.
+login_attempts: OrderedDict[str, list[float]] = OrderedDict()
+
+
 @api_router.post("/auth/login", response_model=LoginResponse)
-async def login(payload: LoginRequest):
+async def login(payload: LoginRequest, request: Request):
+    key = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    attempts = [t for t in login_attempts.get(key, []) if now - t < 60]
+    if len(attempts) >= 10:
+        raise HTTPException(status_code=429, detail="Příliš mnoho pokusů. Zkus to za minutu.", headers={"Retry-After": "60"})
+    login_attempts[key] = attempts + [now]
+    login_attempts.move_to_end(key)
+    if len(login_attempts) > 2048:
+        login_attempts.popitem(last=False)
+
     admin = await db.admins.find_one({"username": payload.username}, {"_id": 0})
-    if not admin or not verify_password(payload.password, admin["password_hash"]):
+    if not admin or not await asyncio.to_thread(verify_password, payload.password, admin["password_hash"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Neplatné přihlašovací údaje")
 
-    return {"access_token": create_access_token(admin["username"]), "username": admin["username"]}
+    return {"access_token": create_access_token(admin["username"], admin.get("auth_version", "0")), "username": admin["username"]}
 
 
 @api_router.get("/auth/me")
@@ -457,22 +500,28 @@ async def auth_me(admin: dict = Depends(get_admin_from_token)):
 
 @api_router.post("/auth/change-credentials")
 async def change_credentials(payload: AdminPasswordChangeRequest, admin: dict = Depends(get_admin_from_token)):
-    if not verify_password(payload.current_password, admin["password_hash"]):
+    if not await asyncio.to_thread(verify_password, payload.current_password, admin["password_hash"]):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Aktuální heslo nesouhlasí")
 
     new_username = payload.new_username.strip()
+    if len(new_username) < 3 or len(payload.new_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Neplatné jméno nebo příliš dlouhé heslo")
     existing = await db.admins.find_one({"username": new_username}, {"_id": 0})
     if existing and existing["id"] != admin["id"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Toto jméno už existuje")
 
-    await db.admins.update_one(
-        {"id": admin["id"]},
-        {"$set": {"username": new_username, "password_hash": hash_password(payload.new_password), "updated_at": now_iso()}},
+    auth_version = uuid.uuid4().hex
+    new_hash = await asyncio.to_thread(hash_password, payload.new_password)
+    result = await db.admins.update_one(
+        {"id": admin["id"], "password_hash": admin["password_hash"]},
+        {"$set": {"username": new_username, "password_hash": new_hash, "auth_version": auth_version, "updated_at": now_iso()}},
     )
+    if not result.matched_count:
+        raise HTTPException(status_code=409, detail="Přihlašovací údaje již byly změněny")
     return {
         "message": "Přihlašovací údaje byly změněny",
         "username": new_username,
-        "access_token": create_access_token(new_username),
+        "access_token": create_access_token(new_username, auth_version),
     }
 
 
@@ -480,10 +529,8 @@ async def change_credentials(payload: AdminPasswordChangeRequest, admin: dict = 
 async def discover_logo(payload: LogoDiscoveryRequest, _: dict = Depends(get_admin_from_token)):
     try:
         return await asyncio.to_thread(discover_site_logo, payload.url)
-    except requests.RequestException:
-        parsed = urlparse(payload.url)
-        fallback_url = f"{parsed.scheme}://{parsed.netloc}/favicon.ico"
-        return {"found": True, "logo_url": fallback_url, "source": "fallback-favicon"}
+    except LogoFetchError:
+        return {"found": False, "logo_url": None, "source": None}
 
 
 @api_router.get("/admin/settings", response_model=LaunchpadSettings)
@@ -598,7 +645,7 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_origins=os.environ["CORS_ORIGINS"].split(","),
     allow_methods=["*"],
     allow_headers=["*"],
@@ -627,7 +674,12 @@ if frontend_build_dir.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_frontend_app(full_path: str):
-        requested_path = frontend_build_dir / full_path
-        if requested_path.exists() and requested_path.is_file():
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint nebyl nalezen")
+        try:
+            requested_path = safe_frontend_file(frontend_build_dir, full_path)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Soubor nebyl nalezen")
+        if requested_path is not None:
             return FileResponse(requested_path)
         return FileResponse(frontend_build_dir / "index.html")
