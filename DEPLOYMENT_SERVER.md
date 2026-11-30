@@ -1,141 +1,57 @@
-# Deployment návod — Linux server / Proxmox VM / Docker host
+# Deployment — Linux / Proxmox / Codespaces
 
-Tento projekt je připravený jako **stable build** pro běžný serverový provoz.
+## Požadavky
+Docker Engine s Compose v2, volný port 8080 (nebo vlastní APP_PORT), dostatek RAM pro Node build a MongoDB. Node.js ani Python na hostiteli nejsou nutné.
 
-## Doporučená architektura
-- **1× app container** — FastAPI backend + zbuilděný React frontend v jednom kontejneru
-- **1× MongoDB container** — persistentní data
+## První spuštění
 
-Tím zůstává nasazení jednoduché a zároveň produkčně použitelné.
-
-## Persistentní data
-Persistentní data jsou uložená zde:
-
-- **Mongo volume / bind mount:** `./catalogue-data/mongodb:/data/db`
-
-Tato složka obsahuje vše důležité:
-- admin login a admin nastavení
-- uložené odkazy
-- loga uložená v databázi
-- click statistiky
-- pořadí, aktivní/neaktivní stav a oblíbené položky
-
-## Environment proměnné
-Použij tyto proměnné v app kontejneru:
-
-- `PORT` — port uvnitř kontejneru, default `8080`
-- `MONGO_URL` — např. `mongodb://mongo:27017`
-- `DB_NAME` — např. `catalogue_portal`
-- `CORS_ORIGINS` — pro single-service může zůstat `*`
-- `JWT_SECRET` — dlouhý vlastní tajný řetězec
-- `TEMP_ADMIN_USERNAME` — první admin login pro prázdnou databázi
-- `TEMP_ADMIN_PASSWORD` — první admin heslo pro prázdnou databázi
-
-Poznámka: `TEMP_ADMIN_USERNAME` a `TEMP_ADMIN_PASSWORD` se použijí jen při **prvním startu s prázdnou databází**. Jakmile admin účet existuje, změny dělej přes UI.
-
-## Výchozí admin login
-- Login: `admin`
-- Password: `HoustonLab10`
-
-Po prvním přihlášení můžeš údaje změnit v administraci v sekci **Změna přihlášení**.
-
-## Lokální spuštění bez Dockeru
-### Backend
 ```bash
-cd backend
-pip install -r requirements.txt
-uvicorn server:app --host 0.0.0.0 --port 8080
+cp -n .env.example .env
+sed -i "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" .env
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail=100 app
 ```
 
-### Frontend vývoj
-```bash
-cd frontend
-yarn install
-yarn start
-```
+Frontend se sestaví uvnitř multi-stage Dockerfile. Aplikace je dostupná na http://127.0.0.1:8080. V Codespaces předej port 8080 jako Private. MongoDB není publikována na hostitele.
 
-### Frontend produkční build
-```bash
-cd frontend
-yarn install
-yarn build
-```
+## Konfigurace
 
-## Docker build a spuštění
-Před Docker buildem musí být frontend build připravený:
+- JWT_SECRET: unikátní náhodný tajný klíč (nesdílet ani necommitovat).
+- TEMP_ADMIN_USERNAME / TEMP_ADMIN_PASSWORD: první admin účet, pouze při prázdné kolekci admins. Pro soukromý test je v šabloně admin/admin. V produkci použij silné heslo; existující účet uprav přes administraci.
+- APP_BIND_ADDRESS: výchozí 127.0.0.1. Pro přístup z LAN lze po bezpečnostním auditu nastavit 0.0.0.0 a omezit přístup firewallem/reverse proxy s HTTPS.
+- APP_PORT: vnější port, výchozí 8080.
+- CORS_ORIGINS: výchozí * kvůli kompatibilitě, v produkci omez podle nasazení.
+
+Tato změna řeší deployment, nikoli všechny bezpečnostní nedostatky. Nezveřejňuj testovací instanci.
+
+## Aktualizace a persistence
 
 ```bash
-cd frontend
-yarn install
-yarn build
-cd ..
-```
-
-Pak spusť:
-
-```bash
+git pull
 docker compose up -d --build
 ```
 
-App bude dostupná na:
+Existující bind mount ./catalogue-data/mongodb:/data/db zůstává beze změny. Nemaž jej při aktualizaci. Změna bootstrap hesla v .env neresetuje existující účet.
 
-- `http://SERVER-IP:8080`
+## Záloha a obnova
 
-## Docker Compose
-Použij přiložený `docker-compose.yml`.
-
-Porty:
-- **8080** — aplikace
-- **27017** — MongoDB se zvenku mapovat nemusí
-
-## Proxmox / VM / Linux server — doporučený postup
-1. Nahraj projekt na server, například do `/opt/catalogue-portal/`
-2. Ověř, že v projektu existuje:
-   - `Dockerfile`
-   - `docker-compose.yml`
-   - `frontend/build/`
-3. Spusť:
-   ```bash
-   docker compose up -d --build
-   ```
-4. Otevři v prohlížeči:
-   - `http://IP-SERVERU:8080`
-
-## Update bez ztráty dat
-1. Zálohuj složku s projektem a hlavně `catalogue-data/mongodb`
-2. Nahraj novou verzi projektu
-3. Pokud se měnil frontend, znovu vytvoř `frontend/build`
-4. Spusť:
-   ```bash
-   docker compose up -d --build
-   ```
-
-Dokud zachováš `catalogue-data/mongodb`, data zůstanou zachovaná.
-
-## Restart bez ztráty dat
-```bash
-docker compose restart
-```
-
-nebo
+Pro konzistentní zálohu u této samostatné MongoDB pozastav zápisy (např. zastav app), pak vytvoř dump:
 
 ```bash
-docker compose down
-docker compose up -d
+docker compose stop app
+docker compose exec -T mongo mongodump --db catalogue_portal --archive --gzip > catalogue-backup.archive.gz
+docker compose start app
 ```
 
-Restart ani stop/start data nesmažou, pokud nesmažeš `catalogue-data/mongodb`.
+Zálohu ukládej mimo repozitář, chráněnou před přístupem dalších osob. Obnovu testuj nejdříve na oddělené databázi.
 
-## Backup persistentních dat
-Stačí zálohovat složku:
+## Diagnostika
 
-- `catalogue-data/mongodb`
+```bash
+docker compose config --quiet
+docker compose ps
+docker compose logs -f app
+```
 
-To je hlavní serverová složka, kterou je potřeba uchovat.
-
-## Stable snapshot / GitHub
-Tato verze je připravená jako referenční stabilní stav.
-
-Doporučený postup:
-1. Ulož tuto verzi do GitHubu jako stable snapshot
-2. Teprve potom dělej další úpravy nebo nový release
+Pokud v repozitáři není yarn.lock, Yarn zatím generuje lockfile při sestavení. Pro reprodukovatelné buildy jej následně vytvoř a commitni; Dockerfile potom automaticky používá --frozen-lockfile.

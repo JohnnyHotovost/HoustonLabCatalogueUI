@@ -1,14 +1,20 @@
 # Katalogový rozcestník
 
-Tato větev je připravená jako **stable snapshot** aktuální funkční verze aplikace.
+React + FastAPI + MongoDB. Frontend se sestavuje automaticky v Dockeru.
 
-## Co je v repozitáři připravené
-- produkční `Dockerfile`
-- `docker-compose.yml` pro běžný Linux server / Proxmox VM / Docker host
-- single-service app container (FastAPI + statický frontend build) + MongoDB container
-- dokumentace pro lokální běh a server deployment v `DEPLOYMENT_SERVER.md`
+## Rychlý start (Linux / Codespaces)
 
-## Rychlé odkazy
-- Deployment návod: `DEPLOYMENT_SERVER.md`
-- Přístupové údaje pro test / první start: `/app/memory/test_credentials.md`
-- Produktové rozhodnutí a backlog: `/app/memory/PRD.md`
+```bash
+cp -n .env.example .env
+# Pro nový .env vytvoř unikátní podpisový klíč:
+sed -i "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" .env
+docker compose up -d --build
+docker compose ps
+```
+
+Otevři port 8080 (v Codespaces přes panel Ports, viditelnost Private).
+Výchozí testovací účet pro novou databázi: admin / admin.
+Před sdílením aplikace nastav silné heslo. Existující admin účet se při restartu nemění.
+
+- [Deployment a zálohování](DEPLOYMENT_SERVER.md)
+- [Produktový popis](memory/PRD.md)
