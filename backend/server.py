@@ -18,7 +18,9 @@ from fastapi.staticfiles import StaticFiles
 from jose import JWTError, jwt
 from motor.motor_asyncio import AsyncIOMotorClient
 from passlib.context import CryptContext
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pymongo import ASCENDING, DESCENDING, ReturnDocument, UpdateOne
+from database_helpers import ordered_link_ids, prepare_import_documents
 from starlette.middleware.cors import CORSMiddleware
 from security_helpers import (LogoFetchError, fetch_public_url, safe_frontend_file)
 
@@ -38,6 +40,15 @@ temp_admin_password = os.environ["TEMP_ADMIN_PASSWORD"]
 
 client = AsyncIOMotorClient(mongo_url)
 db = client[database_name]
+MAX_LINKS = 500
+# The deployment uses a single Uvicorn worker. Serialize catalogue mutations
+# so imports, clicks and reorder cannot race within that worker.
+catalogue_write_lock = asyncio.Lock()
+
+
+async def serialize_catalogue_writes():
+    async with catalogue_write_lock:
+        yield
 
 app = FastAPI(title="Catalogue Portal API")
 api_router = APIRouter(prefix="/api")
@@ -231,11 +242,11 @@ class ReorderPayload(BaseModel):
 
 
 class ImportLinkPayload(LinkPayload):
-    id: Optional[str] = None
-    clicks: int = 0
-    custom_order: Optional[int] = None
-    created_at: Optional[str] = None
-    updated_at: Optional[str] = None
+    id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    clicks: int = Field(default=0, ge=0, le=2**63 - 1)
+    custom_order: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
+    created_at: Optional[str] = Field(default=None, max_length=64)
+    updated_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class ImportPayload(BaseModel):
@@ -427,22 +438,44 @@ async def seed_links_if_empty() -> None:
     await db.links.insert_many([document.copy() for document in documents])
 
 
-async def ensure_seed_data() -> None:
-    await get_settings()
+async def ensure_database_indexes() -> None:
+    # Fail visibly if legacy data contains duplicates; never silently delete it.
+    await db.links.create_index("id", unique=True)
+    await db.links.create_index("custom_order")
+    await db.admins.create_index("id", unique=True)
+    await db.admins.create_index("username", unique=True)
+    await db.settings.create_index("id", unique=True)
 
+
+async def ensure_seed_data() -> None:
+    initialized = await db.metadata.find_one({"_id": "catalogue_initialized"})
+    if not initialized:
+        # Existing databases, even those with zero links, are not reseeded.
+        existing_installation = (
+            await db.admins.count_documents({})
+            or await db.settings.count_documents({})
+            or await db.links.count_documents({})
+        )
+        if not existing_installation:
+            await seed_links_if_empty()
+        await db.metadata.update_one(
+            {"_id": "catalogue_initialized"},
+            {"$setOnInsert": {"initialized_at": now_iso()}},
+            upsert=True,
+        )
+
+    await get_settings()
     if not await db.admins.count_documents({}):
         await db.admins.insert_one(
             {
                 "id": str(uuid.uuid4()),
                 "username": temp_admin_username,
-                "password_hash": hash_password(temp_admin_password),
+                "password_hash": await asyncio.to_thread(hash_password, temp_admin_password),
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
             }
         )
         logger.info("Temporary admin account created: %s", temp_admin_username)
-
-    await seed_links_if_empty()
 
 
 @api_router.get("/")
@@ -450,16 +483,22 @@ async def root():
     return {"message": "Catalogue portal API běží"}
 
 
+@api_router.get("/health")
+async def readiness():
+    await db.command("ping")
+    return {"status": "ok"}
+
+
 @api_router.get("/launchpad", response_model=LaunchpadResponse)
 async def get_launchpad():
     settings = await get_settings()
     filters = {} if settings["show_inactive_public"] else {"is_active": True}
-    links = await db.links.find(filters, {"_id": 0}).to_list(500)
+    links = await db.links.find(filters, {"_id": 0}).to_list(length=None)
     return {"links": sort_links(links, settings["sort_mode"]), "settings": settings}
 
 
 @api_router.post("/links/{link_id}/click")
-async def track_click(link_id: str):
+async def track_click(link_id: str, _write: None = Depends(serialize_catalogue_writes)):
     result = await db.links.update_one(
         {"id": link_id},
         {"$inc": {"clicks": 1}, "$set": {"updated_at": now_iso()}},
@@ -539,7 +578,7 @@ async def get_admin_settings(_: dict = Depends(get_admin_from_token)):
 
 
 @api_router.put("/admin/settings", response_model=LaunchpadSettings)
-async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depends(get_admin_from_token)):
+async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     settings = await get_settings()
     updated = {**settings, **payload.model_dump(), "id": settings["id"]}
     await db.settings.update_one({"id": settings["id"]}, {"$set": updated})
@@ -549,19 +588,22 @@ async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depend
 @api_router.get("/admin/links", response_model=list[LaunchpadLink])
 async def get_admin_links(_: dict = Depends(get_admin_from_token)):
     settings = await get_settings()
-    links = await db.links.find({}, {"_id": 0}).to_list(500)
+    links = await db.links.find({}, {"_id": 0}).to_list(length=None)
     return sort_links(links, settings["sort_mode"])
 
 
 @api_router.post("/admin/links", response_model=LaunchpadLink)
-async def create_link(payload: LinkPayload, _: dict = Depends(get_admin_from_token)):
+async def create_link(payload: LinkPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    if await db.links.count_documents({}) >= MAX_LINKS:
+        raise HTTPException(status_code=409, detail="Dosažen limit 500 odkazů")
+    highest = await db.links.find_one({}, {"custom_order": 1}, sort=[("custom_order", DESCENDING)])
     cleaned = clean_link_payload(payload.model_dump())
     timestamp = now_iso()
     document = {
         "id": str(uuid.uuid4()),
         **cleaned,
         "clicks": 0,
-        "custom_order": await db.links.count_documents({}),
+        "custom_order": highest["custom_order"] + 1 if highest else 0,
         "created_at": timestamp,
         "updated_at": timestamp,
     }
@@ -570,25 +612,31 @@ async def create_link(payload: LinkPayload, _: dict = Depends(get_admin_from_tok
 
 
 @api_router.put("/admin/links/reorder/items")
-async def reorder_links(payload: ReorderPayload, _: dict = Depends(get_admin_from_token)):
-    for index, link_id in enumerate(payload.link_ids):
-        await db.links.update_one({"id": link_id}, {"$set": {"custom_order": index, "updated_at": now_iso()}})
+async def reorder_links(payload: ReorderPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    current = await db.links.find({}, {"_id": 0, "id": 1, "custom_order": 1, "title": 1}).to_list(length=None)
+    try:
+        ids = ordered_link_ids(payload.link_ids, current)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    timestamp = now_iso()
+    if ids:
+        await db.links.bulk_write([UpdateOne({"id": link_id}, {"$set": {"custom_order": index, "updated_at": timestamp}}) for index, link_id in enumerate(ids)])
     return {"success": True}
 
 
 @api_router.put("/admin/links/{link_id}", response_model=LaunchpadLink)
-async def update_link(link_id: str, payload: LinkUpdatePayload, _: dict = Depends(get_admin_from_token)):
-    existing = await db.links.find_one({"id": link_id}, {"_id": 0})
-    if not existing:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Odkaz nebyl nalezen")
-
-    updated = {**existing, **clean_link_payload(payload.model_dump(exclude_unset=True)), "updated_at": now_iso()}
-    await db.links.update_one({"id": link_id}, {"$set": updated})
+async def update_link(link_id: str, payload: LinkUpdatePayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    changes = {**clean_link_payload(payload.model_dump(exclude_unset=True)), "updated_at": now_iso()}
+    updated = await db.links.find_one_and_update(
+        {"id": link_id}, {"$set": changes}, projection={"_id": 0}, return_document=ReturnDocument.AFTER
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Odkaz nebyl nalezen")
     return updated
 
 
 @api_router.delete("/admin/links/{link_id}")
-async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token)):
+async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     result = await db.links.delete_one({"id": link_id})
     if not result.deleted_count:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Odkaz nebyl nalezen")
@@ -598,46 +646,65 @@ async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token)):
 @api_router.get("/admin/export")
 async def export_links(_: dict = Depends(get_admin_from_token)):
     settings = await get_settings()
-    links = await db.links.find({}, {"_id": 0}).to_list(500)
+    links = await db.links.find({}, {"_id": 0}).to_list(length=None)
     return {"settings": settings, "links": sorted(links, key=lambda item: item["custom_order"])}
 
 
 @api_router.post("/admin/import")
-async def import_links(payload: ImportPayload, _: dict = Depends(get_admin_from_token)):
+async def import_links(payload: ImportPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     settings = await get_settings()
-    imported_settings_source = payload.settings or settings
-    imported_settings = SettingsUpdatePayload(
-        sort_mode=imported_settings_source.get("sort_mode", settings["sort_mode"]),
-        open_in_new_tab=imported_settings_source.get("open_in_new_tab", settings["open_in_new_tab"]),
-        show_inactive_public=imported_settings_source.get("show_inactive_public", settings["show_inactive_public"]),
-    )
-    await db.settings.update_one(
-        {"id": settings["id"]},
-        {"$set": {**imported_settings.model_dump(), "id": settings["id"]}},
-    )
-
-    await db.links.delete_many({})
-    documents = []
-    for index, link in enumerate(payload.links):
-        link_dict = clean_link_payload(link.model_dump())
-        documents.append(
-            {
-                "id": link_dict.get("id") or str(uuid.uuid4()),
-                "title": link_dict["title"],
-                "url": link_dict["url"],
-                "logo_url": link_dict.get("logo_url"),
-                "logo_data": link_dict.get("logo_data"),
-                "clicks": link_dict.get("clicks", 0),
-                "is_active": link_dict.get("is_active", True),
-                "is_favorite": link_dict.get("is_favorite", False),
-                "custom_order": link_dict.get("custom_order", index),
-                "created_at": link_dict.get("created_at") or now_iso(),
-                "updated_at": link_dict.get("updated_at") or now_iso(),
-            }
+    source = payload.settings if payload.settings is not None else settings
+    try:
+        imported_settings = SettingsUpdatePayload(
+            sort_mode=source.get("sort_mode", settings["sort_mode"]),
+            open_in_new_tab=source.get("open_in_new_tab", settings["open_in_new_tab"]),
+            show_inactive_public=source.get("show_inactive_public", settings["show_inactive_public"]),
         )
+        documents = prepare_import_documents(
+            [clean_link_payload(link.model_dump()) for link in payload.links], now_iso()
+        )
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail="Neplatný import: " + str(exc)) from exc
 
-    if documents:
-        await db.links.insert_many([document.copy() for document in documents])
+    # Standalone MongoDB does not support multi-document transactions.
+    # Stage and index the replacement before touching the live collection.
+    stage_name = "links_import_stage_" + uuid.uuid4().hex
+    stage = db[stage_name]
+    swapped = False
+    try:
+        await stage.create_index("id", unique=True)
+        await stage.create_index("custom_order")
+        if documents:
+            await stage.insert_many(documents)
+
+        # Keep the latest pre-import backup in MongoDB (including empty lists).
+        # $out replaces the backup only after the aggregation succeeds.
+        await db.links.aggregate([{"$out": "links_import_backup"}]).to_list(length=None)
+        await db.metadata.replace_one(
+            {"_id": "links_import_backup"},
+            {"_id": "links_import_backup", "settings": settings, "created_at": now_iso()},
+            upsert=True,
+        )
+        await stage.rename("links", dropTarget=True)
+        swapped = True
+        await db.settings.update_one(
+            {"id": settings["id"]},
+            {"$set": {**imported_settings.model_dump(), "id": settings["id"]}},
+        )
+    except Exception as exc:
+        logger.exception("Catalogue import failed (links swapped=%s)", swapped)
+        detail = "Import selhal. Původní odkazy nebyly nahrazeny."
+        if swapped:
+            detail = "Odkazy byly nahrazeny, ale nastavení se nepodařilo uložit. Původní data jsou v záloze."
+        # A network error during rename can leave its outcome unknown.
+        if not swapped:
+            detail = "Import selhal. Před opakováním ověř stav dat; případná záloha je v MongoDB."
+        raise HTTPException(status_code=500, detail=detail) from exc
+    finally:
+        try:
+            await db.drop_collection(stage_name)
+        except Exception:
+            logger.exception("Could not remove import staging collection")
     return {"success": True, "count": len(documents)}
 
 
@@ -654,6 +721,7 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup_event():
+    await ensure_database_indexes()
     await ensure_seed_data()
 
 
