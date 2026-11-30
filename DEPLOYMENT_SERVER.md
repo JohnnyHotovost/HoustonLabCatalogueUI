@@ -68,3 +68,21 @@ Pokud v repozitáři není yarn.lock, Yarn zatím generuje lockfile při sestave
   `PYTHONPATH=backend python -m unittest discover -s backend/tests -p test_security_helpers.py`
 
 Full integration tests, external script cleanup, dependency audit and CI remain pending.
+
+## Database reliability (current development branch)
+
+- Existing databases are migrated in place. New unique indexes on links.id, admins.id, admins.username and settings.id reject duplicate legacy data at startup; inspect logs and back up before correcting duplicates.
+- Placeholder links seed only on first initialization. An existing installation with an empty catalogue stays empty after restart.
+- Catalogue creation and imports accept at most 500 items. Reads and exports no longer silently truncate existing records above that limit.
+- Reorder rejects duplicate/unknown IDs, preserves omitted links in their previous relative order and assigns contiguous ranks.
+- An import validates its settings, IDs and timestamps, builds an indexed staging collection, and keeps the latest previous links in `links_import_backup`. Previous settings are recorded in the `metadata` document with _id `links_import_backup`. Only then does it rename the staged collection over the live links collection.
+- The backup is overwritten by the next successful backup operation and is not a substitute for external mongodump backups. If an import returns an error, inspect the live data and backup before retrying. A network failure during rename can leave the outcome uncertain. The links replacement is atomic at the collection level; settings are written separately. Standalone MongoDB does not support a transaction covering both operations.
+- Catalogue writes are serialized in a single backend worker. Do not scale to multiple app replicas without a shared lock or transactional design. Reorder bulk writes are not a multi-document transaction.
+- The app healthcheck now verifies MongoDB connectivity via /api/health.
+
+Run pure helper tests from the repository root:
+```bash
+PYTHONPATH=backend python -m unittest discover -s backend/tests -p 'test_*helpers.py'
+```
+
+Integration tests against a disposable MongoDB instance are still required before merging.
