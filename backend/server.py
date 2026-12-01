@@ -3,22 +3,26 @@ import logging
 import os
 import re
 import uuid
+import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
-import requests
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from jose import JWTError, jwt
 from motor.motor_asyncio import AsyncIOMotorClient
 from passlib.context import CryptContext
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pymongo import ASCENDING, DESCENDING, ReturnDocument, UpdateOne
+from database_helpers import ordered_link_ids, prepare_import_documents
 from starlette.middleware.cors import CORSMiddleware
+from security_helpers import (LogoFetchError, fetch_public_url, safe_frontend_file)
 
 
 ROOT_DIR = Path(__file__).parent
@@ -29,11 +33,22 @@ frontend_static_dir = frontend_build_dir / "static"
 mongo_url = os.environ["MONGO_URL"]
 database_name = os.environ["DB_NAME"]
 jwt_secret = os.environ["JWT_SECRET"]
+if len(jwt_secret) < 32 or jwt_secret == "change-this-long-random-secret":
+    raise RuntimeError("JWT_SECRET must be a unique secret of at least 32 characters")
 temp_admin_username = os.environ["TEMP_ADMIN_USERNAME"]
 temp_admin_password = os.environ["TEMP_ADMIN_PASSWORD"]
 
 client = AsyncIOMotorClient(mongo_url)
 db = client[database_name]
+MAX_LINKS = 500
+# The deployment uses a single Uvicorn worker. Serialize catalogue mutations
+# so imports, clicks and reorder cannot race within that worker.
+catalogue_write_lock = asyncio.Lock()
+
+
+async def serialize_catalogue_writes():
+    async with catalogue_write_lock:
+        yield
 
 app = FastAPI(title="Catalogue Portal API")
 api_router = APIRouter(prefix="/api")
@@ -55,8 +70,12 @@ def normalize_http_url(value: str) -> str:
     if "://" not in cleaned:
         cleaned = f"https://{cleaned}"
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if len(cleaned) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        raise ValueError("Neplatná URL")
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
         raise ValueError("URL musí začínat http:// nebo https://")
+    # Accessing port also rejects malformed port numbers.
+    _ = parsed.port
     return cleaned
 
 
@@ -72,9 +91,10 @@ def verify_password(password: str, password_hash: str) -> bool:
     return password_context.verify(password, password_hash)
 
 
-def create_access_token(username: str) -> str:
+def create_access_token(username: str, auth_version: str) -> str:
     payload = {
         "sub": username,
+        "ver": auth_version,
         "exp": datetime.now(timezone.utc) + timedelta(hours=12),
     }
     return jwt.encode(payload, jwt_secret, algorithm="HS256")
@@ -101,15 +121,26 @@ class AdminPasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+def validate_title(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Název je povinný")
+    return value.strip()
+
+
 class LinkPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=80)
     url: str
     logo_url: Optional[str] = None
-    logo_data: Optional[str] = None
+    logo_data: Optional[str] = Field(default=None, max_length=2_800_000)
     is_active: bool = True
     is_favorite: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def validate_nonblank_title(cls, value: str) -> str:
+        return validate_title(value)
 
     @field_validator("url")
     @classmethod
@@ -130,15 +161,25 @@ class LinkUpdatePayload(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=80)
     url: Optional[str] = None
     logo_url: Optional[str] = None
-    logo_data: Optional[str] = None
+    logo_data: Optional[str] = Field(default=None, max_length=2_800_000)
     is_active: Optional[bool] = None
     is_favorite: Optional[bool] = None
 
+    @field_validator("title", "url", "is_active", "is_favorite")
+    @classmethod
+    def reject_explicit_null(cls, value):
+        if value is None:
+            raise ValueError("Hodnota nesmí být prázdná")
+        return value
+
+    @field_validator("title")
+    @classmethod
+    def validate_nonblank_title(cls, value: str) -> str:
+        return validate_title(value)
+
     @field_validator("url")
     @classmethod
-    def validate_optional_url(cls, value: Optional[str]) -> Optional[str]:
-        if value in (None, ""):
-            return value
+    def validate_optional_url(cls, value: str) -> str:
         return normalize_http_url(value)
 
     @field_validator("logo_url")
@@ -197,22 +238,22 @@ class SettingsUpdatePayload(BaseModel):
 class ReorderPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    link_ids: list[str] = Field(min_length=1)
+    link_ids: list[str] = Field(min_length=1, max_length=500)
 
 
 class ImportLinkPayload(LinkPayload):
-    id: Optional[str] = None
-    clicks: int = 0
-    custom_order: Optional[int] = None
-    created_at: Optional[str] = None
-    updated_at: Optional[str] = None
+    id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    clicks: int = Field(default=0, ge=0, le=2**63 - 1)
+    custom_order: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
+    created_at: Optional[str] = Field(default=None, max_length=64)
+    updated_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class ImportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     settings: Optional[dict] = None
-    links: list[ImportLinkPayload] = Field(default_factory=list)
+    links: list[ImportLinkPayload] = Field(default_factory=list, max_length=500)
 
 
 class LogoDiscoveryRequest(BaseModel):
@@ -249,8 +290,8 @@ async def get_admin_from_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Neplatný token")
 
     admin = await db.admins.find_one({"username": username}, {"_id": 0})
-    if not admin:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Admin nebyl nalezen")
+    if not admin or payload.get("ver") != admin.get("auth_version", "0"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Přihlášení vypršelo")
     return admin
 
 
@@ -339,17 +380,15 @@ def extract_logo_candidates(page_url: str, html: str) -> list[tuple[str, str]]:
 
 
 def discover_site_logo(url: str) -> dict:
-    page_response = requests.get(url, headers=request_headers, timeout=8)
-    page_response.raise_for_status()
-    html = page_response.text[:100000]
+    page_url, _, body = fetch_public_url(url, max_bytes=100_000)
+    html = body.decode("utf-8", errors="replace")
 
-    for candidate_url, source in extract_logo_candidates(url, html):
+    for candidate_url, source in extract_logo_candidates(page_url, html)[:5]:
         try:
-            image_response = requests.get(candidate_url, headers=request_headers, timeout=6, stream=True)
-            content_type = image_response.headers.get("content-type", "")
-            if image_response.ok and (content_type.startswith("image/") or is_likely_image_url(candidate_url)):
-                return {"found": True, "logo_url": candidate_url, "source": source}
-        except requests.RequestException:
+            final_url, content_type, _ = fetch_public_url(candidate_url, max_bytes=0)
+            if content_type.lower().startswith("image/"):
+                return {"found": True, "logo_url": final_url, "source": source}
+        except LogoFetchError:
             continue
 
     return {"found": False, "logo_url": None, "source": None}
@@ -399,22 +438,44 @@ async def seed_links_if_empty() -> None:
     await db.links.insert_many([document.copy() for document in documents])
 
 
-async def ensure_seed_data() -> None:
-    await get_settings()
+async def ensure_database_indexes() -> None:
+    # Fail visibly if legacy data contains duplicates; never silently delete it.
+    await db.links.create_index("id", unique=True)
+    await db.links.create_index("custom_order")
+    await db.admins.create_index("id", unique=True)
+    await db.admins.create_index("username", unique=True)
+    await db.settings.create_index("id", unique=True)
 
+
+async def ensure_seed_data() -> None:
+    initialized = await db.metadata.find_one({"_id": "catalogue_initialized"})
+    if not initialized:
+        # Existing databases, even those with zero links, are not reseeded.
+        existing_installation = (
+            await db.admins.count_documents({})
+            or await db.settings.count_documents({})
+            or await db.links.count_documents({})
+        )
+        if not existing_installation:
+            await seed_links_if_empty()
+        await db.metadata.update_one(
+            {"_id": "catalogue_initialized"},
+            {"$setOnInsert": {"initialized_at": now_iso()}},
+            upsert=True,
+        )
+
+    await get_settings()
     if not await db.admins.count_documents({}):
         await db.admins.insert_one(
             {
                 "id": str(uuid.uuid4()),
                 "username": temp_admin_username,
-                "password_hash": hash_password(temp_admin_password),
+                "password_hash": await asyncio.to_thread(hash_password, temp_admin_password),
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
             }
         )
         logger.info("Temporary admin account created: %s", temp_admin_username)
-
-    await seed_links_if_empty()
 
 
 @api_router.get("/")
@@ -422,16 +483,22 @@ async def root():
     return {"message": "Catalogue portal API běží"}
 
 
+@api_router.get("/health")
+async def readiness():
+    await db.command("ping")
+    return {"status": "ok"}
+
+
 @api_router.get("/launchpad", response_model=LaunchpadResponse)
 async def get_launchpad():
     settings = await get_settings()
     filters = {} if settings["show_inactive_public"] else {"is_active": True}
-    links = await db.links.find(filters, {"_id": 0}).to_list(500)
+    links = await db.links.find(filters, {"_id": 0}).to_list(length=None)
     return {"links": sort_links(links, settings["sort_mode"]), "settings": settings}
 
 
 @api_router.post("/links/{link_id}/click")
-async def track_click(link_id: str):
+async def track_click(link_id: str, _write: None = Depends(serialize_catalogue_writes)):
     result = await db.links.update_one(
         {"id": link_id},
         {"$inc": {"clicks": 1}, "$set": {"updated_at": now_iso()}},
@@ -441,13 +508,28 @@ async def track_click(link_id: str):
     return {"success": True}
 
 
+# Per-worker, bounded login attempt limiter. A trusted reverse proxy may
+# aggregate clients; use a shared limiter for multi-worker deployments.
+login_attempts: OrderedDict[str, list[float]] = OrderedDict()
+
+
 @api_router.post("/auth/login", response_model=LoginResponse)
-async def login(payload: LoginRequest):
+async def login(payload: LoginRequest, request: Request):
+    key = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    attempts = [t for t in login_attempts.get(key, []) if now - t < 60]
+    if len(attempts) >= 10:
+        raise HTTPException(status_code=429, detail="Příliš mnoho pokusů. Zkus to za minutu.", headers={"Retry-After": "60"})
+    login_attempts[key] = attempts + [now]
+    login_attempts.move_to_end(key)
+    if len(login_attempts) > 2048:
+        login_attempts.popitem(last=False)
+
     admin = await db.admins.find_one({"username": payload.username}, {"_id": 0})
-    if not admin or not verify_password(payload.password, admin["password_hash"]):
+    if not admin or not await asyncio.to_thread(verify_password, payload.password, admin["password_hash"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Neplatné přihlašovací údaje")
 
-    return {"access_token": create_access_token(admin["username"]), "username": admin["username"]}
+    return {"access_token": create_access_token(admin["username"], admin.get("auth_version", "0")), "username": admin["username"]}
 
 
 @api_router.get("/auth/me")
@@ -457,22 +539,28 @@ async def auth_me(admin: dict = Depends(get_admin_from_token)):
 
 @api_router.post("/auth/change-credentials")
 async def change_credentials(payload: AdminPasswordChangeRequest, admin: dict = Depends(get_admin_from_token)):
-    if not verify_password(payload.current_password, admin["password_hash"]):
+    if not await asyncio.to_thread(verify_password, payload.current_password, admin["password_hash"]):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Aktuální heslo nesouhlasí")
 
     new_username = payload.new_username.strip()
+    if len(new_username) < 3 or len(payload.new_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Neplatné jméno nebo příliš dlouhé heslo")
     existing = await db.admins.find_one({"username": new_username}, {"_id": 0})
     if existing and existing["id"] != admin["id"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Toto jméno už existuje")
 
-    await db.admins.update_one(
-        {"id": admin["id"]},
-        {"$set": {"username": new_username, "password_hash": hash_password(payload.new_password), "updated_at": now_iso()}},
+    auth_version = uuid.uuid4().hex
+    new_hash = await asyncio.to_thread(hash_password, payload.new_password)
+    result = await db.admins.update_one(
+        {"id": admin["id"], "password_hash": admin["password_hash"]},
+        {"$set": {"username": new_username, "password_hash": new_hash, "auth_version": auth_version, "updated_at": now_iso()}},
     )
+    if not result.matched_count:
+        raise HTTPException(status_code=409, detail="Přihlašovací údaje již byly změněny")
     return {
         "message": "Přihlašovací údaje byly změněny",
         "username": new_username,
-        "access_token": create_access_token(new_username),
+        "access_token": create_access_token(new_username, auth_version),
     }
 
 
@@ -480,10 +568,8 @@ async def change_credentials(payload: AdminPasswordChangeRequest, admin: dict = 
 async def discover_logo(payload: LogoDiscoveryRequest, _: dict = Depends(get_admin_from_token)):
     try:
         return await asyncio.to_thread(discover_site_logo, payload.url)
-    except requests.RequestException:
-        parsed = urlparse(payload.url)
-        fallback_url = f"{parsed.scheme}://{parsed.netloc}/favicon.ico"
-        return {"found": True, "logo_url": fallback_url, "source": "fallback-favicon"}
+    except LogoFetchError:
+        return {"found": False, "logo_url": None, "source": None}
 
 
 @api_router.get("/admin/settings", response_model=LaunchpadSettings)
@@ -492,7 +578,7 @@ async def get_admin_settings(_: dict = Depends(get_admin_from_token)):
 
 
 @api_router.put("/admin/settings", response_model=LaunchpadSettings)
-async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depends(get_admin_from_token)):
+async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     settings = await get_settings()
     updated = {**settings, **payload.model_dump(), "id": settings["id"]}
     await db.settings.update_one({"id": settings["id"]}, {"$set": updated})
@@ -502,19 +588,22 @@ async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depend
 @api_router.get("/admin/links", response_model=list[LaunchpadLink])
 async def get_admin_links(_: dict = Depends(get_admin_from_token)):
     settings = await get_settings()
-    links = await db.links.find({}, {"_id": 0}).to_list(500)
+    links = await db.links.find({}, {"_id": 0}).to_list(length=None)
     return sort_links(links, settings["sort_mode"])
 
 
 @api_router.post("/admin/links", response_model=LaunchpadLink)
-async def create_link(payload: LinkPayload, _: dict = Depends(get_admin_from_token)):
+async def create_link(payload: LinkPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    if await db.links.count_documents({}) >= MAX_LINKS:
+        raise HTTPException(status_code=409, detail="Dosažen limit 500 odkazů")
+    highest = await db.links.find_one({}, {"custom_order": 1}, sort=[("custom_order", DESCENDING)])
     cleaned = clean_link_payload(payload.model_dump())
     timestamp = now_iso()
     document = {
         "id": str(uuid.uuid4()),
         **cleaned,
         "clicks": 0,
-        "custom_order": await db.links.count_documents({}),
+        "custom_order": highest["custom_order"] + 1 if highest else 0,
         "created_at": timestamp,
         "updated_at": timestamp,
     }
@@ -523,25 +612,31 @@ async def create_link(payload: LinkPayload, _: dict = Depends(get_admin_from_tok
 
 
 @api_router.put("/admin/links/reorder/items")
-async def reorder_links(payload: ReorderPayload, _: dict = Depends(get_admin_from_token)):
-    for index, link_id in enumerate(payload.link_ids):
-        await db.links.update_one({"id": link_id}, {"$set": {"custom_order": index, "updated_at": now_iso()}})
+async def reorder_links(payload: ReorderPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    current = await db.links.find({}, {"_id": 0, "id": 1, "custom_order": 1, "title": 1}).to_list(length=None)
+    try:
+        ids = ordered_link_ids(payload.link_ids, current)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    timestamp = now_iso()
+    if ids:
+        await db.links.bulk_write([UpdateOne({"id": link_id}, {"$set": {"custom_order": index, "updated_at": timestamp}}) for index, link_id in enumerate(ids)])
     return {"success": True}
 
 
 @api_router.put("/admin/links/{link_id}", response_model=LaunchpadLink)
-async def update_link(link_id: str, payload: LinkUpdatePayload, _: dict = Depends(get_admin_from_token)):
-    existing = await db.links.find_one({"id": link_id}, {"_id": 0})
-    if not existing:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Odkaz nebyl nalezen")
-
-    updated = {**existing, **clean_link_payload(payload.model_dump(exclude_unset=True)), "updated_at": now_iso()}
-    await db.links.update_one({"id": link_id}, {"$set": updated})
+async def update_link(link_id: str, payload: LinkUpdatePayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    changes = {**clean_link_payload(payload.model_dump(exclude_unset=True)), "updated_at": now_iso()}
+    updated = await db.links.find_one_and_update(
+        {"id": link_id}, {"$set": changes}, projection={"_id": 0}, return_document=ReturnDocument.AFTER
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Odkaz nebyl nalezen")
     return updated
 
 
 @api_router.delete("/admin/links/{link_id}")
-async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token)):
+async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     result = await db.links.delete_one({"id": link_id})
     if not result.deleted_count:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Odkaz nebyl nalezen")
@@ -551,46 +646,65 @@ async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token)):
 @api_router.get("/admin/export")
 async def export_links(_: dict = Depends(get_admin_from_token)):
     settings = await get_settings()
-    links = await db.links.find({}, {"_id": 0}).to_list(500)
+    links = await db.links.find({}, {"_id": 0}).to_list(length=None)
     return {"settings": settings, "links": sorted(links, key=lambda item: item["custom_order"])}
 
 
 @api_router.post("/admin/import")
-async def import_links(payload: ImportPayload, _: dict = Depends(get_admin_from_token)):
+async def import_links(payload: ImportPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     settings = await get_settings()
-    imported_settings_source = payload.settings or settings
-    imported_settings = SettingsUpdatePayload(
-        sort_mode=imported_settings_source.get("sort_mode", settings["sort_mode"]),
-        open_in_new_tab=imported_settings_source.get("open_in_new_tab", settings["open_in_new_tab"]),
-        show_inactive_public=imported_settings_source.get("show_inactive_public", settings["show_inactive_public"]),
-    )
-    await db.settings.update_one(
-        {"id": settings["id"]},
-        {"$set": {**imported_settings.model_dump(), "id": settings["id"]}},
-    )
-
-    await db.links.delete_many({})
-    documents = []
-    for index, link in enumerate(payload.links):
-        link_dict = clean_link_payload(link.model_dump())
-        documents.append(
-            {
-                "id": link_dict.get("id") or str(uuid.uuid4()),
-                "title": link_dict["title"],
-                "url": link_dict["url"],
-                "logo_url": link_dict.get("logo_url"),
-                "logo_data": link_dict.get("logo_data"),
-                "clicks": link_dict.get("clicks", 0),
-                "is_active": link_dict.get("is_active", True),
-                "is_favorite": link_dict.get("is_favorite", False),
-                "custom_order": link_dict.get("custom_order", index),
-                "created_at": link_dict.get("created_at") or now_iso(),
-                "updated_at": link_dict.get("updated_at") or now_iso(),
-            }
+    source = payload.settings if payload.settings is not None else settings
+    try:
+        imported_settings = SettingsUpdatePayload(
+            sort_mode=source.get("sort_mode", settings["sort_mode"]),
+            open_in_new_tab=source.get("open_in_new_tab", settings["open_in_new_tab"]),
+            show_inactive_public=source.get("show_inactive_public", settings["show_inactive_public"]),
         )
+        documents = prepare_import_documents(
+            [clean_link_payload(link.model_dump()) for link in payload.links], now_iso()
+        )
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail="Neplatný import: " + str(exc)) from exc
 
-    if documents:
-        await db.links.insert_many([document.copy() for document in documents])
+    # Standalone MongoDB does not support multi-document transactions.
+    # Stage and index the replacement before touching the live collection.
+    stage_name = "links_import_stage_" + uuid.uuid4().hex
+    stage = db[stage_name]
+    swapped = False
+    try:
+        await stage.create_index("id", unique=True)
+        await stage.create_index("custom_order")
+        if documents:
+            await stage.insert_many(documents)
+
+        # Keep the latest pre-import backup in MongoDB (including empty lists).
+        # $out replaces the backup only after the aggregation succeeds.
+        await db.links.aggregate([{"$out": "links_import_backup"}]).to_list(length=None)
+        await db.metadata.replace_one(
+            {"_id": "links_import_backup"},
+            {"_id": "links_import_backup", "settings": settings, "created_at": now_iso()},
+            upsert=True,
+        )
+        await stage.rename("links", dropTarget=True)
+        swapped = True
+        await db.settings.update_one(
+            {"id": settings["id"]},
+            {"$set": {**imported_settings.model_dump(), "id": settings["id"]}},
+        )
+    except Exception as exc:
+        logger.exception("Catalogue import failed (links swapped=%s)", swapped)
+        detail = "Import selhal. Původní odkazy nebyly nahrazeny."
+        if swapped:
+            detail = "Odkazy byly nahrazeny, ale nastavení se nepodařilo uložit. Původní data jsou v záloze."
+        # A network error during rename can leave its outcome unknown.
+        if not swapped:
+            detail = "Import selhal. Před opakováním ověř stav dat; případná záloha je v MongoDB."
+        raise HTTPException(status_code=500, detail=detail) from exc
+    finally:
+        try:
+            await db.drop_collection(stage_name)
+        except Exception:
+            logger.exception("Could not remove import staging collection")
     return {"success": True, "count": len(documents)}
 
 
@@ -598,7 +712,7 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_origins=os.environ["CORS_ORIGINS"].split(","),
     allow_methods=["*"],
     allow_headers=["*"],
@@ -607,6 +721,7 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup_event():
+    await ensure_database_indexes()
     await ensure_seed_data()
 
 
@@ -627,7 +742,12 @@ if frontend_build_dir.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_frontend_app(full_path: str):
-        requested_path = frontend_build_dir / full_path
-        if requested_path.exists() and requested_path.is_file():
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint nebyl nalezen")
+        try:
+            requested_path = safe_frontend_file(frontend_build_dir, full_path)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Soubor nebyl nalezen")
+        if requested_path is not None:
             return FileResponse(requested_path)
         return FileResponse(frontend_build_dir / "index.html")
