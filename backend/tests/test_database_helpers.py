@@ -1,5 +1,5 @@
 import unittest
-from database_helpers import ordered_link_ids, prepare_import_documents
+from database_helpers import catalogue_revision, ordered_link_ids, prepare_import_documents
 
 NOW = "2026-01-01T00:00:00+00:00"
 
@@ -32,6 +32,25 @@ class DatabaseHelpersTests(unittest.TestCase):
 
     def test_empty_import(self):
         self.assertEqual(prepare_import_documents([], NOW), [])
+
+    def test_complete_export_preserves_rank_gaps(self):
+        rows = [
+            {"id": "b", "custom_order": 9, "created_at": NOW, "updated_at": NOW},
+            {"id": "a", "custom_order": 2, "created_at": NOW, "updated_at": NOW},
+        ]
+        self.assertEqual(prepare_import_documents(rows, NOW), list(reversed(rows)))
+
+    def test_preview_revision_allows_clicks_but_detects_content_changes(self):
+        catalogue = {"settings": {"sort_mode": "custom"}, "links": [
+            {"id": "a", "title": "A", "custom_order": 2, "clicks": 0, "updated_at": NOW},
+            {"id": "b", "title": "B", "custom_order": 3, "clicks": 1, "updated_at": NOW},
+        ]}
+        revision = catalogue_revision(catalogue)
+        catalogue["links"].reverse()
+        catalogue["links"][0].update(clicks=8, updated_at="2026-02-01T00:00:00+00:00")
+        self.assertEqual(catalogue_revision(catalogue), revision)
+        catalogue["links"][0]["title"] = "Changed"
+        self.assertNotEqual(catalogue_revision(catalogue), revision)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,9 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pymongo import ASCENDING, DESCENDING, ReturnDocument, UpdateOne
-from database_helpers import ordered_link_ids, prepare_import_documents
+from pymongo.errors import PyMongoError
+from catalogue_imports import BACKUP_QUERY, recover_pending_import, replace_catalogue
+from database_helpers import catalogue_revision, ordered_link_ids, prepare_import_documents
 from starlette.middleware.cors import CORSMiddleware
 from security_helpers import (LogoFetchError, fetch_public_url, safe_frontend_file)
 
@@ -42,12 +44,16 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[database_name]
 MAX_LINKS = 500
 # The deployment uses a single Uvicorn worker. Serialize catalogue mutations
-# so imports, clicks and reorder cannot race within that worker.
+# and snapshots so reads cannot observe half of a recovered import.
 catalogue_write_lock = asyncio.Lock()
 
 
 async def serialize_catalogue_writes():
     async with catalogue_write_lock:
+        try:
+            await recover_pending_import(db)
+        except PyMongoError as exc:
+            raise HTTPException(status_code=503, detail="Probíhá obnova přerušeného importu. Zkus to znovu za chvíli.") from exc
         yield
 
 app = FastAPI(title="Catalogue Portal API")
@@ -238,7 +244,7 @@ class SettingsUpdatePayload(BaseModel):
 class ReorderPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    link_ids: list[str] = Field(min_length=1, max_length=500)
+    link_ids: list[str] = Field(min_length=1)
 
 
 class ImportLinkPayload(LinkPayload):
@@ -253,7 +259,7 @@ class ImportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     settings: Optional[dict] = None
-    links: list[ImportLinkPayload] = Field(default_factory=list, max_length=500)
+    links: list[ImportLinkPayload]
 
 
 class LogoDiscoveryRequest(BaseModel):
@@ -490,7 +496,7 @@ async def readiness():
 
 
 @api_router.get("/launchpad", response_model=LaunchpadResponse)
-async def get_launchpad():
+async def get_launchpad(_write: None = Depends(serialize_catalogue_writes)):
     settings = await get_settings()
     filters = {} if settings["show_inactive_public"] else {"is_active": True}
     links = await db.links.find(filters, {"_id": 0}).to_list(length=None)
@@ -573,7 +579,7 @@ async def discover_logo(payload: LogoDiscoveryRequest, _: dict = Depends(get_adm
 
 
 @api_router.get("/admin/settings", response_model=LaunchpadSettings)
-async def get_admin_settings(_: dict = Depends(get_admin_from_token)):
+async def get_admin_settings(_: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     return await get_settings()
 
 
@@ -586,7 +592,7 @@ async def update_admin_settings(payload: SettingsUpdatePayload, _: dict = Depend
 
 
 @api_router.get("/admin/links", response_model=list[LaunchpadLink])
-async def get_admin_links(_: dict = Depends(get_admin_from_token)):
+async def get_admin_links(_: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
     settings = await get_settings()
     links = await db.links.find({}, {"_id": 0}).to_list(length=None)
     return sort_links(links, settings["sort_mode"])
@@ -643,16 +649,13 @@ async def delete_link(link_id: str, _: dict = Depends(get_admin_from_token), _wr
     return {"success": True}
 
 
-@api_router.get("/admin/export")
-async def export_links(_: dict = Depends(get_admin_from_token)):
+async def read_catalogue():
     settings = await get_settings()
     links = await db.links.find({}, {"_id": 0}).to_list(length=None)
     return {"settings": settings, "links": sorted(links, key=lambda item: item["custom_order"])}
 
 
-@api_router.post("/admin/import")
-async def import_links(payload: ImportPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
-    settings = await get_settings()
+def prepare_import(payload, settings):
     source = payload.settings if payload.settings is not None else settings
     try:
         imported_settings = SettingsUpdatePayload(
@@ -666,46 +669,67 @@ async def import_links(payload: ImportPayload, _: dict = Depends(get_admin_from_
     except (ValueError, ValidationError) as exc:
         raise HTTPException(status_code=422, detail="Neplatný import: " + str(exc)) from exc
 
-    # Standalone MongoDB does not support multi-document transactions.
-    # Stage and index the replacement before touching the live collection.
-    stage_name = "links_import_stage_" + uuid.uuid4().hex
-    stage = db[stage_name]
-    swapped = False
-    try:
-        await stage.create_index("id", unique=True)
-        await stage.create_index("custom_order")
-        if documents:
-            await stage.insert_many(documents)
+    return documents, {**settings, **imported_settings.model_dump()}
 
-        # Keep the latest pre-import backup in MongoDB (including empty lists).
-        # $out replaces the backup only after the aggregation succeeds.
-        await db.links.aggregate([{"$out": "links_import_backup"}]).to_list(length=None)
-        await db.metadata.replace_one(
-            {"_id": "links_import_backup"},
-            {"_id": "links_import_backup", "settings": settings, "created_at": now_iso()},
-            upsert=True,
-        )
-        await stage.rename("links", dropTarget=True)
-        swapped = True
-        await db.settings.update_one(
-            {"id": settings["id"]},
-            {"$set": {**imported_settings.model_dump(), "id": settings["id"]}},
-        )
-    except Exception as exc:
-        logger.exception("Catalogue import failed (links swapped=%s)", swapped)
-        detail = "Import selhal. Původní odkazy nebyly nahrazeny."
-        if swapped:
-            detail = "Odkazy byly nahrazeny, ale nastavení se nepodařilo uložit. Původní data jsou v záloze."
-        # A network error during rename can leave its outcome unknown.
-        if not swapped:
-            detail = "Import selhal. Před opakováním ověř stav dat; případná záloha je v MongoDB."
-        raise HTTPException(status_code=500, detail=detail) from exc
-    finally:
-        try:
-            await db.drop_collection(stage_name)
-        except Exception:
-            logger.exception("Could not remove import staging collection")
-    return {"success": True, "count": len(documents)}
+
+@api_router.get("/admin/export")
+async def export_links(_: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    return await read_catalogue()
+
+
+@api_router.post("/admin/import/preview")
+async def preview_import(payload: ImportPayload, _: dict = Depends(get_admin_from_token), _write: None = Depends(serialize_catalogue_writes)):
+    current = await read_catalogue()
+    documents, settings = prepare_import(payload, current["settings"])
+    return {
+        "current_count": len(current["links"]),
+        "import_count": len(documents),
+        "settings_changed": settings != current["settings"],
+        "revision": catalogue_revision(current),
+    }
+
+
+@api_router.post("/admin/import")
+async def import_links(
+    payload: ImportPayload,
+    confirm_empty: bool = False,
+    expected_revision: Optional[str] = None,
+    _: dict = Depends(get_admin_from_token),
+    _write: None = Depends(serialize_catalogue_writes),
+):
+    if not payload.links and not confirm_empty:
+        raise HTTPException(status_code=422, detail="Prázdný katalog vyžaduje výslovné potvrzení vyprázdnění.")
+    current = await read_catalogue()
+    if expected_revision is not None and expected_revision != catalogue_revision(current):
+        raise HTTPException(status_code=409, detail="Obsah katalogu se od náhledu změnil. Načti náhled znovu.")
+    documents, settings = prepare_import(payload, current["settings"])
+    try:
+        backup_id = await replace_catalogue(db, documents, current["settings"], settings, now_iso())
+    except PyMongoError as exc:
+        logger.exception("Catalogue import could not be confirmed")
+        raise HTTPException(status_code=503, detail="Import se nepodařilo potvrdit. Před opakováním načti katalog a zálohy importů. Přerušený zápis se při dostupné databázi dokončí nebo zruší automaticky.") from exc
+    return {"success": True, "count": len(documents), "backup_id": backup_id}
+
+
+@api_router.get("/admin/import/backups")
+async def list_import_backups(_: dict = Depends(get_admin_from_token)):
+    backups = await db.metadata.find(BACKUP_QUERY).sort([("created_at", DESCENDING), ("_id", DESCENDING)]).to_list(length=None)
+    result = []
+    for backup in backups:
+        count = backup.get("count")
+        if count is None:
+            count = await db[backup["_id"]].count_documents({})
+        result.append({"id": backup["_id"], "created_at": backup["created_at"], "count": count})
+    return result
+
+
+@api_router.get("/admin/import/backups/{backup_id}")
+async def download_import_backup(backup_id: str, _: dict = Depends(get_admin_from_token)):
+    backup = await db.metadata.find_one({"_id": backup_id, **BACKUP_QUERY})
+    if backup is None or backup_id not in await db.list_collection_names():
+        raise HTTPException(status_code=404, detail="Záloha importu nebyla nalezena.")
+    links = await db[backup_id].find({}, {"_id": 0}).sort("custom_order", ASCENDING).to_list(length=None)
+    return {"settings": backup["settings"], "links": links}
 
 
 app.include_router(api_router)
@@ -721,6 +745,7 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup_event():
+    await recover_pending_import(db)
     await ensure_database_indexes()
     await ensure_seed_data()
 

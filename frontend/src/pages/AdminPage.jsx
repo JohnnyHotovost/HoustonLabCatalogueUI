@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, LogOut, Plus, Upload, ArrowLeft } from "lucide-react";
+import { Download, LogOut, Plus, Upload, ArrowLeft, History } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -7,6 +7,7 @@ import {
   clearStoredToken,
   createAdminLink,
   deleteAdminLink,
+  downloadCatalogueJson,
   exportAdminLinks,
   fetchAdminLinks,
   fetchAdminSettings,
@@ -14,6 +15,7 @@ import {
   getApiErrorMessage,
   getStoredToken,
   importAdminLinks,
+  previewAdminImport,
   reorderAdminLinks,
   setStoredToken,
   updateAdminLink,
@@ -22,6 +24,8 @@ import {
 import { AdminLoginDialog } from "../components/AdminLoginDialog";
 import { CredentialsCard } from "../components/admin/CredentialsCard";
 import { LinkFormDialog } from "../components/admin/LinkFormDialog";
+import { ImportDialog } from "../components/admin/ImportDialog";
+import { ImportBackupsDialog } from "../components/admin/ImportBackupsDialog";
 import { LinksTable } from "../components/admin/LinksTable";
 import { SortableOrderList } from "../components/admin/SortableOrderList";
 import { Button } from "../components/ui/button";
@@ -55,6 +59,11 @@ export default function AdminPage() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingOrder, setSavingOrder] = useState(false);
   const [savingCredentials, setSavingCredentials] = useState(false);
+  const [importPreview, setImportPreview] = useState(null);
+  const [preparingImport, setPreparingImport] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [backupsOpen, setBackupsOpen] = useState(false);
 
   const loadAdminData = useCallback(async (activeToken = token) => {
     if (!activeToken) {
@@ -173,13 +182,7 @@ export default function AdminPage() {
   const handleExport = async () => {
     try {
       const data = await exportAdminLinks(token);
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = "katalogovy-rozcestnik-export.json";
-      anchor.click();
-      URL.revokeObjectURL(url);
+      downloadCatalogueJson(data, "katalogovy-rozcestnik-export.json");
       toast.success("Export je připravený.");
     } catch (error) {
       toast.error("Export se nepodařil.");
@@ -192,16 +195,32 @@ export default function AdminPage() {
       return;
     }
 
+    setPreparingImport(true);
+    setImportError("");
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await importAdminLinks(token, parsed);
-      toast.success("Import proběhl v pořádku.");
-      await loadAdminData(token);
+      const preview = await previewAdminImport(token, parsed);
+      setImportPreview({ ...preview, filename: file.name, payload: parsed });
     } catch (error) {
       toast.error(getApiErrorMessage(error, "Importovaný soubor není validní JSON export."));
     } finally {
       event.target.value = "";
+      setPreparingImport(false);
+    }
+  };
+
+  const handleConfirmImport = async (confirmEmpty) => {
+    setImporting(true);
+    try {
+      await importAdminLinks(token, importPreview.payload, { confirmEmpty, revision: importPreview.revision });
+      setImportPreview(null);
+      toast.success("Katalog byl nahrazen. Původní stav najdeš v zálohách importů.");
+      await loadAdminData(token);
+    } catch (error) {
+      setImportError(getApiErrorMessage(error, "Import se nepodařilo potvrdit. Zavři náhled a ověř katalog i zálohy importů před opakováním."));
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -271,9 +290,20 @@ export default function AdminPage() {
               className="rounded-xl"
               data-testid="admin-import-button"
               onClick={() => fileInputRef.current?.click()}
+              disabled={preparingImport || importing}
             >
               <Upload className="mr-2 h-4 w-4" />
-              Import
+              {preparingImport ? "Kontroluji soubor…" : "Import"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              className="rounded-xl"
+              data-testid="admin-import-backups-button"
+              onClick={() => setBackupsOpen(true)}
+            >
+              <History className="mr-2 h-4 w-4" />
+              Zálohy importů
             </Button>
             <input ref={fileInputRef} type="file" accept="application/json" className="hidden" data-testid="admin-import-input" onChange={handleImport} />
             <Button
@@ -421,6 +451,16 @@ export default function AdminPage() {
         </section>
       </div>
 
+      {importPreview ? (
+        <ImportDialog
+          preview={importPreview}
+          saving={importing}
+          error={importError}
+          onConfirm={handleConfirmImport}
+          onCancel={() => setImportPreview(null)}
+        />
+      ) : null}
+      {backupsOpen ? <ImportBackupsDialog token={token} onClose={() => setBackupsOpen(false)} /> : null}
       <LinkFormDialog
         open={dialogOpen}
         onOpenChange={(nextOpen) => {

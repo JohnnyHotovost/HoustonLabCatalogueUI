@@ -117,9 +117,39 @@ export const exportAdminLinks = async (token) => {
   return data;
 };
 
-export const importAdminLinks = async (token, payload) => {
-  const { data } = await api.post("/admin/import", payload, authHeaders(token));
+export const previewAdminImport = async (token, payload) => {
+  const { data } = await api.post("/admin/import/preview", payload, authHeaders(token));
   return data;
+};
+
+export const importAdminLinks = async (token, payload, options = {}) => {
+  const { data } = await api.post("/admin/import", payload, {
+    ...authHeaders(token),
+    params: { confirm_empty: options.confirmEmpty, expected_revision: options.revision },
+  });
+  return data;
+};
+
+export const fetchImportBackups = async (token) => {
+  const { data } = await api.get("/admin/import/backups", authHeaders(token));
+  return data;
+};
+
+export const fetchImportBackup = async (token, id) => {
+  const { data } = await api.get(`/admin/import/backups/${encodeURIComponent(id)}`, authHeaders(token));
+  return data;
+};
+
+export const downloadCatalogueJson = (data, filename) => {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
 export const trackLinkClick = async (id) => {

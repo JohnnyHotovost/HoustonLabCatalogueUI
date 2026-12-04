@@ -1,4 +1,6 @@
 """Pure catalogue data preparation helpers (no database connection)."""
+import hashlib
+import json
 import uuid
 from datetime import datetime, timezone
 
@@ -37,8 +39,21 @@ def prepare_import_documents(links, timestamp):
         rank = item.get("custom_order")
         ordered.append((index if rank is None else rank, index, item))
     ordered.sort(key=lambda entry: (entry[0], entry[1]))
+    # Full exports retain their ranks, including gaps left by deleted links.
+    preserve_ranks = all(link.get("custom_order") is not None for link in links)
     result = []
     for index, (_, _, item) in enumerate(ordered):
-        item["custom_order"] = index
+        if not preserve_ranks:
+            item["custom_order"] = index
         result.append(item)
     return result
+
+
+def catalogue_revision(catalogue):
+    """Invalidate a preview after content changes, allowing ordinary clicks."""
+    links = [
+        {key: value for key, value in link.items() if key not in {"clicks", "updated_at"}}
+        for link in sorted(catalogue["links"], key=lambda link: link["id"])
+    ]
+    content = json.dumps({"settings": catalogue["settings"], "links": links}, sort_keys=True)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()

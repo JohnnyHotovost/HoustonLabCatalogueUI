@@ -12,6 +12,7 @@ frontend/build
 **/*credentials.json
 **/*token.json
 catalogue-data/
+catalogue-backup*.archive.gz
 backend/tests/
 tests/
 test_reports/
